@@ -1,0 +1,127 @@
+from collections import deque
+import time
+import iio
+import numpy as np
+import adi
+
+# --- НАСТРОЙКИ ПОД HACKRF 1.4 ГГц ---
+FREQ_HZ = 1_400_000_000   # Частота 1.4 ГГц
+SAMPLE_RATE = 2_500_000   # 2.5 MSPS
+BANDWIDTH = 1_000_000     # Полоса 1 МГц
+BASE_M = 0.105            # База между антеннами (10.5 см)
+GAIN_DB = 65              # Подняли усиление с 55 до 65 дБ (если пик > 1800, снизь до 50)
+INVERT = False            # True, если лево и право перепутаны
+
+
+def find_pluto_uri():
+    for uri, name in iio.scan_contexts().items():
+        if uri.startswith("usb:") and "Pluto" in name:
+            return uri
+    raise RuntimeError("Pluto+ не найден по USB.")
+
+
+def measure_cw_phase(iq_a, iq_b):
+    """Выделяет несущую в спектре (по 5 бинам вокруг пика) и измеряет разность фаз."""
+    iq_a = iq_a - np.mean(iq_a)
+    iq_b = iq_b - np.mean(iq_b)
+
+    win = np.hanning(len(iq_a))
+    spec_a = np.fft.fft(iq_a * win)
+    spec_b = np.fft.fft(iq_b * win)
+
+    mag = np.abs(spec_a) + np.abs(spec_b)
+    # Исключаем зону вокруг DC (0 Гц), где сидит просачивание гетеродина
+    mag[:15] = 0
+    mag[-15:] = 0
+    idx = int(np.argmax(mag))
+
+    # Суммируем комплексные произведения в окне ±2 бина вокруг пика (убирает скачки фазы)
+    lo = max(15, idx - 2)
+    hi = min(len(mag) - 15, idx + 3)
+    cross_vec = np.sum(spec_a[lo:hi] * np.conj(spec_b[lo:hi]))
+    phase_rad = np.angle(cross_vec)
+
+    snr_db = 20 * np.log10(mag[idx] / (np.median(mag[15:-15]) + 1e-9))
+    pseudo_std = max(0.5, 45.0 - snr_db)
+    return phase_rad, pseudo_std
+
+
+def phase_to_azimuth(phase_rad, zero_rad, freq_hz, base_m, invert=False):
+    diff = (phase_rad - zero_rad + np.pi) % (2 * np.pi) - np.pi
+    if invert:
+        diff = -diff
+
+    wavelength = 299_792_458.0 / freq_hz
+    sin_theta = np.clip((diff * wavelength) / (2 * np.pi * base_m), -1.0, 1.0)
+    return np.degrees(np.arcsin(sin_theta))
+
+
+def main():
+    uri = find_pluto_uri()
+    sdr = adi.ad9361(uri=uri)
+
+    try:
+        sdr.rx_enabled_channels = [0, 1]
+        sdr.sample_rate = SAMPLE_RATE
+        sdr.rx_rf_bandwidth = BANDWIDTH
+        sdr.rx_buffer_size = 4_096
+        sdr.rx_lo = FREQ_HZ
+
+        sdr.gain_control_mode_chan0 = "manual"
+        sdr.gain_control_mode_chan1 = "manual"
+        sdr.rx_hardwaregain_chan0 = GAIN_DB
+        sdr.rx_hardwaregain_chan1 = GAIN_DB
+        sdr.tx_hardwaregain_chan0 = -89.75
+        sdr.tx_hardwaregain_chan1 = -89.75
+        time.sleep(0.2)
+
+        input("Включи передачу на HackRF (1400.2 МГц), поставь по центру и нажми Enter: ")
+
+        # Калибровка нуля по 15 быстрым замерам
+        cal_vectors = []
+        while len(cal_vectors) < 15:
+            a, b = sdr.rx()
+            phase_rad, std_deg = measure_cw_phase(a, b)
+            peak = max(np.max(np.abs(a)), np.max(np.abs(b)))
+            if peak > 100 and std_deg < 30.0:
+                cal_vectors.append(np.exp(1j * phase_rad))
+            else:
+                print(f"Жду сигнал (пик: {peak:.0f}, шум: {std_deg:.1f}°)...", flush=True)
+                time.sleep(0.1)
+
+        zero_rad = np.angle(np.mean(cal_vectors))
+        print(f"\nНоль выставлен ({np.degrees(zero_rad):+.1f}°). Двигай HackRF!\n", flush=True)
+
+        # Буфер сглаживания последних 8 векторов фазы
+        smooth_buf = deque(maxlen=8)
+
+        while True:
+            a, b = sdr.rx()
+            phase_rad, std_deg = measure_cw_phase(a, b)
+            peak = max(np.max(np.abs(a)), np.max(np.abs(b)))
+
+            if peak < 80:
+                print(f"Нет сигнала (пик АЦП: {peak:.0f})", flush=True)
+                time.sleep(0.15)
+                continue
+
+            smooth_buf.append(np.exp(1j * phase_rad))
+            avg_phase = np.angle(np.mean(smooth_buf))
+            az = phase_to_azimuth(avg_phase, zero_rad, FREQ_HZ, BASE_M, INVERT)
+
+            print(f"Азимут: {az:+6.1f}°  |  Сырой Δφ: {np.degrees(phase_rad):+6.1f}°  |  Пик АЦП: {peak:.0f}", flush=True)
+            time.sleep(0.08)
+
+    except KeyboardInterrupt:
+        print("\nОстановлено.")
+    finally:
+        try:
+            if getattr(sdr, "_rx_stream", None) is not None:
+                sdr._rx_stream = None
+            sdr.rx_destroy_buffer()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
