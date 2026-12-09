@@ -1,0 +1,486 @@
+import sys
+import os
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+
+
+# ================= НАСТРОЙКИ =================
+
+SCRIPT = Path(__file__).resolve().with_name("test11.py")
+TARGET_SECTOR = 10
+UPDATE_MS = 80
+
+
+# ================= ДАННЫЕ ====================
+
+state = {
+    "azimuth": 0.0,
+    "phase": 0.0,
+    "peak": 0.0,
+    "signal": False,
+    "status": "Калибровка...",
+    "last_update": 0.0,
+    "error": ""
+}
+
+lock = threading.Lock()
+
+pattern = re.compile(
+    r"Азимут:\s*([+-]?[\d.]+)°"
+    r"\s*\|\s*Сырой Δφ:\s*([+-]?[\d.]+)°"
+    r"\s*\|\s*Пик АЦП:\s*([\d.]+)"
+)
+
+
+# ================= ДИАГНОСТИКА ===============
+
+print("=" * 50, flush=True)
+print("Запуск визуализатора", flush=True)
+print(f"Python: {sys.executable}", flush=True)
+print(f"Пеленгатор: {SCRIPT}", flush=True)
+print(f"Файл существует: {SCRIPT.exists()}", flush=True)
+print("=" * 50, flush=True)
+
+if not SCRIPT.exists():
+    raise FileNotFoundError(
+        f"Не найден файл: {SCRIPT}"
+    )
+
+input(
+    "Включи HackRF, поставь его по центру "
+    "антенн и нажми Enter: "
+)
+
+
+# ================= ПЕЛЕНГАТОР =================
+
+process = subprocess.Popen(
+    [sys.executable, "-u", str(SCRIPT)],
+    cwd=str(SCRIPT.parent),
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    encoding="utf-8",
+    errors="replace",
+    env={
+        **os.environ,
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1"
+    },
+    bufsize=1
+)
+
+print(
+    f"Процесс запущен. PID: {process.pid}",
+    flush=True
+)
+
+try:
+    process.stdin.write("\n")
+    process.stdin.flush()
+
+except (BrokenPipeError, OSError) as error:
+    print(
+        f"Ошибка передачи Enter: {error}",
+        flush=True
+    )
+
+
+def read_data():
+    """Получение данных и ошибок из test11.py."""
+
+    last_line = ""
+
+    try:
+        for line in process.stdout:
+
+            print(line, end="", flush=True)
+
+            if line.strip():
+                last_line = line.strip()
+
+            match = pattern.search(line)
+
+            with lock:
+
+                if match:
+                    state["azimuth"] = float(
+                        match.group(1)
+                    )
+
+                    state["phase"] = float(
+                        match.group(2)
+                    )
+
+                    state["peak"] = float(
+                        match.group(3)
+                    )
+
+                    state["signal"] = True
+                    state["status"] = "Измерение"
+                    state["last_update"] = time.monotonic()
+
+                elif "Нет сигнала" in line:
+                    state["signal"] = False
+                    state["status"] = "Нет сигнала"
+
+                elif "Жду сигнал" in line:
+                    state["signal"] = False
+                    state["status"] = "Ожидание сигнала"
+
+                elif "Ноль выставлен" in line:
+                    state["status"] = "Калибровка завершена"
+
+                elif "Error" in line or "Exception" in line:
+                    state["error"] = line.strip()
+
+    except Exception as error:
+
+        print(
+            f"Ошибка чтения данных: {error}",
+            flush=True
+        )
+
+        with lock:
+            state["error"] = str(error)
+
+    finally:
+
+        exit_code = process.wait()
+
+        print("\n" + "=" * 50, flush=True)
+
+        print(
+            f"Код завершения test11.py: {exit_code}",
+            flush=True
+        )
+
+        print(
+            f"Последняя строка: {last_line}",
+            flush=True
+        )
+
+        print("=" * 50, flush=True)
+
+        with lock:
+            state["signal"] = False
+            state["status"] = (
+                f"Остановлен (код {exit_code})"
+            )
+
+            if exit_code != 0 and not state["error"]:
+                state["error"] = last_line
+
+
+threading.Thread(
+    target=read_data,
+    daemon=True
+).start()
+
+
+# ================= ИНТЕРФЕЙС =================
+
+plt.style.use("dark_background")
+
+fig, ax = plt.subplots(
+    figsize=(8, 9),
+    subplot_kw={"projection": "polar"}
+)
+
+fig.patch.set_facecolor("#101820")
+ax.set_facecolor("#101820")
+
+fig.subplots_adjust(
+    top=0.76,
+    bottom=0.17,
+    left=0.12,
+    right=0.88
+)
+
+fig.canvas.manager.set_window_title(
+    "Phase Direction Finder"
+)
+
+ax.set_theta_zero_location("N")
+ax.set_theta_direction(-1)
+
+ax.set_ylim(0, 1)
+ax.set_yticks([0.25, 0.5, 0.75, 1])
+ax.set_yticklabels([])
+
+ax.set_thetagrids(np.arange(0, 360, 30))
+ax.grid(color="#435460", alpha=0.5)
+ax.spines["polar"].set_color("#435460")
+
+
+# ================= ЦЕЛЕВОЙ СЕКТОР =============
+
+sector = np.deg2rad(
+    np.linspace(-TARGET_SECTOR, TARGET_SECTOR, 100)
+)
+
+ax.fill_between(
+    sector,
+    0,
+    1,
+    color="#00e676",
+    alpha=0.12
+)
+
+
+# ================= ЛИНИЯ АНТЕНН ===============
+
+ax.plot(
+    np.deg2rad([270, 270, 90, 90]),
+    [0.95, 0, 0, 0.95],
+    color="#8796a5",
+    linewidth=2
+)
+
+ax.scatter(
+    np.deg2rad([90, 270]),
+    [0.95, 0.95],
+    color="#8796a5",
+    s=70
+)
+
+ax.text(
+    np.deg2rad(270),
+    0.78,
+    "RX1",
+    ha="center",
+    color="#8796a5"
+)
+
+ax.text(
+    np.deg2rad(90),
+    0.78,
+    "RX2",
+    ha="center",
+    color="#8796a5"
+)
+
+
+# ================= СТРЕЛКИ ====================
+
+arrow, = ax.plot(
+    [0, 0],
+    [0, 0.85],
+    color="#00e676",
+    linewidth=4,
+    solid_capstyle="round"
+)
+
+tip, = ax.plot(
+    [0],
+    [0.85],
+    marker="o",
+    markersize=10,
+    color="#00e676"
+)
+
+back_arrow, = ax.plot(
+    [np.pi, np.pi],
+    [0, 0.85],
+    linestyle="--",
+    color="#00e676",
+    alpha=0.3,
+    linewidth=2
+)
+
+ax.scatter(
+    0, 0,
+    s=90,
+    color="#8796a5",
+    zorder=10
+)
+
+
+# ================= ТЕКСТ ======================
+
+fig.text(
+    0.5, 0.96,
+    "PHASE DIRECTION FINDER",
+    ha="center",
+    fontsize=15,
+    color="#8796a5"
+)
+
+angle_text = fig.text(
+    0.5, 0.86,
+    "—",
+    ha="center",
+    fontsize=48,
+    fontweight="bold",
+    color="#00e676"
+)
+
+status_text = fig.text(
+    0.5, 0.81,
+    "КАЛИБРОВКА",
+    ha="center",
+    fontsize=15,
+    color="#8796a5"
+)
+
+info_text = fig.text(
+    0.5, 0.09,
+    "",
+    ha="center",
+    fontsize=12,
+    color="#8796a5",
+    wrap=True
+)
+
+fig.text(
+    0.5, 0.035,
+    "Pluto+  |  1.4 GHz  |  Phase AoA",
+    ha="center",
+    fontsize=10,
+    color="#657580"
+)
+
+
+# ================= ОБНОВЛЕНИЕ =================
+
+def update(frame):
+
+    with lock:
+        data = state.copy()
+
+    az = data["azimuth"]
+    phase = data["phase"]
+    peak = data["peak"]
+
+    valid = (
+        data["signal"]
+        and time.monotonic() - data["last_update"] < 2
+    )
+
+    arrow.set_visible(valid)
+    tip.set_visible(valid)
+    back_arrow.set_visible(valid)
+
+    if not valid:
+
+        angle_text.set_text("—")
+        angle_text.set_color("#8796a5")
+
+        status_text.set_text(
+            data["status"].upper()
+        )
+
+        if data["error"]:
+
+            status_text.set_color("#ff5252")
+
+            info_text.set_text(
+                data["error"][:150]
+            )
+
+            info_text.set_color("#ff5252")
+
+        else:
+
+            status_text.set_color("#8796a5")
+            info_text.set_text("")
+
+        return
+
+    theta = np.deg2rad(az)
+
+    arrow.set_data(
+        [theta, theta],
+        [0, 0.85]
+    )
+
+    tip.set_data(
+        [theta],
+        [0.85]
+    )
+
+    back_theta = np.pi - theta
+
+    back_arrow.set_data(
+        [back_theta, back_theta],
+        [0, 0.85]
+    )
+
+    angle_text.set_text(f"{az:+.1f}°")
+
+    if abs(az) <= TARGET_SECTOR:
+
+        color = "#00e676"
+        status = "НА ЦЕЛИ"
+
+    elif az < 0:
+
+        color = "#ffb300"
+        status = "ИСТОЧНИК СЛЕВА"
+
+    else:
+
+        color = "#ffb300"
+        status = "ИСТОЧНИК СПРАВА"
+
+    arrow.set_color(color)
+    tip.set_color(color)
+    back_arrow.set_color(color)
+    angle_text.set_color(color)
+
+    status_text.set_text(status)
+    status_text.set_color(color)
+
+    info_text.set_color("#8796a5")
+
+    info_text.set_text(
+        f"Разность фаз: {phase:+.1f}°\n"
+        f"Пик АЦП: {peak:.0f}"
+    )
+
+
+# ================= ЗАВЕРШЕНИЕ =================
+
+def stop_process(event=None):
+
+    if process.poll() is None:
+
+        print(
+            "Останавливаю пеленгатор...",
+            flush=True
+        )
+
+        process.terminate()
+
+        try:
+            process.wait(timeout=3)
+
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+fig.canvas.mpl_connect(
+    "close_event",
+    stop_process
+)
+
+
+# ================= ЗАПУСК =====================
+
+animation = FuncAnimation(
+    fig,
+    update,
+    interval=UPDATE_MS,
+    cache_frame_data=False
+)
+
+plt.show(block=True)
