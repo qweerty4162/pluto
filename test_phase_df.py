@@ -97,6 +97,59 @@ class DirectionFinderTests(unittest.TestCase):
             self.assertIsNone(f.add(self.m(phi=.7))[0])
         self.assertAlmostEqual(f.add(self.m(phi=.7))[0], .7)
 
+    def test_sub_bin_frequency_estimate(self):
+        # A non-bin-centered tone: interpolated estimate is closer than an FFT bin.
+        frequency = p.TARGET_FREQ - 10963.5
+        tone = self.tone(frequency)
+        m = p.analyze_samples(100*tone+self.noise(), 40*tone+self.noise(),
+                              self.fs, p.RX_LO_FREQ)
+        self.assertLess(abs(m.freq-frequency), self.fs/p.NUM_SAMPLES/4)
+
+    def test_tracking_follows_moving_phase_without_old_window_lag(self):
+        f = p.PhaseFilter()
+        values = np.deg2rad([0, 0, 0, 15, 30, 45, 60, 75])
+        for i, phase in enumerate(values):
+            phi, status = f.add(self.m(phi=phase), timestamp=i * .025)
+        self.assertIsNone(status)
+        self.assertEqual(f.mode, "движение")
+        self.assertAlmostEqual(phi, values[-1], delta=np.deg2rad(2))
+
+    def test_jump_requires_consistent_follow_up_and_gap_resets(self):
+        f = p.PhaseFilter()
+        for i in range(5):
+            phi, status = f.add(self.m(phi=0), timestamp=i * .025)
+        self.assertIsNone(status)
+        self.assertIsNone(f.add(self.m(phi=1.5), timestamp=.125)[0])
+        f.add(self.m(phi=1.5), timestamp=.15)
+        phi, status = f.add(self.m(phi=1.5), timestamp=.175)
+        self.assertIsNone(status)
+        self.assertAlmostEqual(phi, 1.5, delta=.01)
+        self.assertIsNone(f.add(self.m(phi=1.5), timestamp=.7)[0])
+
+    def test_empirical_calibration_corrects_stable_bias_and_interpolates(self):
+        zero = 2.8
+        angles = [-60, -30, 0, 30, 60]
+        # Example nonlinear response: physical angle differs from ideal phase model.
+        deltas = np.deg2rad([-138, -80, 0, 76, 145])
+        points = {angle:p.wrap(zero+delta) for angle,delta in zip(angles,deltas)}
+        model = p.AngleModel(zero, points)
+        for angle, phase in points.items():
+            estimated, _ = model.estimate(phase)
+            self.assertAlmostEqual(estimated, angle, delta=1e-8)
+        m, _ = model.estimate(p.wrap(zero+np.deg2rad(38)))
+        self.assertAlmostEqual(m, 15, delta=1e-8)
+        self.assertIsNone(model.estimate(p.wrap(zero+np.deg2rad(160)))[0])
+
+    def test_empirical_calibration_handles_reversed_sign(self):
+        zero = -2.9
+        model = p.AngleModel(zero, {-60:p.wrap(zero+2.4), 0:zero,
+                                    60:p.wrap(zero-2.4)})
+        self.assertAlmostEqual(model.estimate(p.wrap(zero-1.2))[0], 30, delta=1e-8)
+
+    def test_empirical_calibration_rejects_nonmonotonic_data(self):
+        with self.assertRaises(ValueError):
+            p.AngleModel(0, {-60:-2, -30:.2, 0:0, 30:.8, 60:2})
+
     def test_angle_math(self):
         phi_cal = 3.0
         for angle in (-80, -45, 0, 30, 80):

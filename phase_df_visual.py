@@ -32,7 +32,13 @@ FILTER_COUNT = 5
 FILTER_MIN_COUNT = 3
 FILTER_MIN_R = 0.98
 FILTER_MAX_RESIDUAL_DEG = 24.0
-RX_INTERVAL_S = 0.1
+CAL_INTERVAL_S = 0.1
+RX_INTERVAL_S = 0.025       # Измерения чаще, интерфейс обновляется отдельно
+PLOT_INTERVAL_S = 0.08
+MOTION_MIN_DEG = 8.0         # Минимальное изменение фазы для режима движения
+MOTION_MAX_RESIDUAL_DEG = 8.0
+MULTIPOINT_CAL = False       # True: дополнительно калибровать на -60,-30,+30,+60
+CAL_ANGLES = (0, -60, -30, 30, 60)
 PRINT_INTERVAL_S = 0.5
 ANGLE_SIGN = 1
 ON_TARGET_DEG = 5
@@ -109,11 +115,24 @@ def analyze_samples(rx0, rx1, sample_rate, lo_freq, locked_freq=None):
     level0 = 20 * np.log10(max(mag0[peak_idx] / noise0, 1e-12))
     level1 = 20 * np.log10(max(mag1[peak_idx] / noise1, 1e-12))
 
-    # Когерентная оценка тона на выбранном FFT-бине в каждой четверти буфера.
+    # Уточнение частоты между FFT-бинами по параболе логарифма общего пика.
+    # Это уменьшает погрешность демодуляции, но не исправляет ошибку опорного такта.
+    left, right = (peak_idx - 1) % n, (peak_idx + 1) % n
+    refined_offset = float(freqs[peak_idx])
+    if signal_mask[left] and signal_mask[right]:
+        y = np.log(np.maximum(np.minimum(
+            mag0[[left, peak_idx, right]] / noise0,
+            mag1[[left, peak_idx, right]] / noise1), 1e-12))
+        curvature = y[0] - 2 * y[1] + y[2]
+        if curvature < -1e-12:
+            fraction = np.clip(0.5 * (y[0] - y[2]) / curvature, -0.5, 0.5)
+            refined_offset += float(fraction) * sample_rate / n
+
+    # Когерентная оценка тона на уточнённой частоте в каждой четверти буфера.
     # Общий временной сдвиг фазы сокращается в z0 * conj(z1).
     length = n // SEGMENTS
     kernel = np.hanning(length) * np.exp(
-        -2j * np.pi * freqs[peak_idx] * np.arange(length) / sample_rate
+        -2j * np.pi * refined_offset * np.arange(length) / sample_rate
     )
     z0 = x0[:length * SEGMENTS].reshape(SEGMENTS, length) @ kernel
     z1 = x1[:length * SEGMENTS].reshape(SEGMENTS, length) @ kernel
@@ -121,11 +140,16 @@ def analyze_samples(rx0, rx1, sample_rate, lo_freq, locked_freq=None):
     if np.any(np.abs(cross) < 1e-12):
         phi, buffer_r = 0.0, 0.0
     else:
-        phi, buffer_r = circular_stats(np.angle(cross))
+        # Доверяем подблокам с уверенным приёмом в обоих каналах,
+        # но не позволяем одному сильному подблоку скрыть нестабильность остальных.
+        _, buffer_r = circular_stats(np.angle(cross))
+        weights = np.minimum(np.abs(z0), np.abs(z1))
+        weights = np.minimum(weights, 2 * max(np.median(weights), 1e-12))
+        phi = float(np.angle(np.sum(weights * cross / np.abs(cross))))
 
     wide_indices = np.flatnonzero(np.abs(freqs) > 10_000)
     wide_peak = rf_freqs[wide_indices[np.argmax(mag0[wide_indices])]]
-    return Measurement(phi, rf_freqs[peak_idx], level0, level1,
+    return Measurement(phi, lo_freq + refined_offset, level0, level1,
                        adc0, adc1, wide_peak, buffer_r)
 
 
@@ -178,25 +202,75 @@ class CalibrationWindow:
 
 
 class PhaseFilter:
-    """Отбрасывает сомнительные измерения, усредняет только согласованные фазы."""
+    """Сглаживает статический сигнал, при согласованном движении оценивает
+    фазу ближе к последнему измерению, а не к середине прошлого окна."""
     def __init__(self):
-        self.phases = deque(maxlen=FILTER_COUNT)
+        self.samples = deque(maxlen=FILTER_COUNT)
         self.r = 0.0
+        self.mode = "ожидание"
 
-    def add(self, m):
+    @property
+    def phases(self):
+        return [v for _, v in self.samples]
+
+    def add(self, m, timestamp=None):
+        timestamp = time.monotonic() if timestamp is None else float(timestamp)
         reason = rejection_reason(m, RX_THRESHOLD_DB)
         if reason:
-            self.phases.clear()
+            self.samples.clear()
             self.r = 0.0
+            self.mode = "нет сигнала"
             return None, reason
-        self.phases.append(m.phi)
-        if len(self.phases) < FILTER_MIN_COUNT:
+        if self.samples and timestamp - self.samples[-1][0] > 0.3:
+            self.samples.clear()
+        if self.samples and timestamp <= self.samples[-1][0]:
+            timestamp = self.samples[-1][0] + RX_INTERVAL_S
+        self.samples.append((timestamp, m.phi))
+        if len(self.samples) < FILTER_MIN_COUNT:
+            self.mode = "ожидание"
             return None, "Накопление измерений"
-        phi, self.r = circular_stats(self.phases)
-        residual = np.max(np.abs(np.degrees(wrap(np.asarray(self.phases) - phi))))
-        if self.r < FILTER_MIN_R or residual > FILTER_MAX_RESIDUAL_DEG:
-            return None, "Нестабильная фаза"
-        return phi, None
+
+        # Не используем линейное усреднение углов с переходом через ±pi.
+        times = np.asarray([t for t, _ in self.samples])
+        phases = np.unwrap(np.asarray(self.phases))
+        phi, self.r = circular_stats(phases)
+        # Согласованный тренд может давать низкое R без плохого сигнала.
+        # Проверяем последние 3–5 отсчётов: прогноз только на момент последнего
+        # измерения, без экстраполяции в будущее.
+        for n in range(len(phases), FILTER_MIN_COUNT - 1, -1):
+            y = phases[-n:]
+            t = times[-n:] - times[-1]
+            slope, intercept = np.polyfit(t, y, 1)
+            fitted = slope * t + intercept
+            residual = np.max(np.abs(np.degrees(y - fitted)))
+            excursion = abs(np.degrees(slope * (t[-1] - t[0])))
+            # Изолированный скачок не должен выглядеть как быстрое движение.
+            steps = np.diff(y)
+            same_direction = np.all(steps * slope >= -np.deg2rad(2) * abs(slope))
+            if (excursion >= MOTION_MIN_DEG and residual <= MOTION_MAX_RESIDUAL_DEG
+                    and same_direction and abs(np.degrees(y[-1] - intercept)) <= 6):
+                self.mode = "движение"
+                self.r = circular_stats(y - fitted)[1]
+                estimate = float(np.clip(intercept, np.min(y), np.max(y)))
+                return float(wrap(estimate)), None
+
+        # Стабильное окно: круговое усреднение.
+        residual = np.max(np.abs(np.degrees(wrap(phases - phi))))
+        if self.r >= FILTER_MIN_R and residual <= FILTER_MAX_RESIDUAL_DEG:
+            self.mode = "статический"
+            return phi, None
+        # После реального резкого поворота принимаем новый устойчивый участок,
+        # но не одиночное измерение, даже если в нём уровень сигнала высок.
+        recent = phases[-FILTER_MIN_COUNT:]
+        recent_phi, recent_r = circular_stats(recent)
+        recent_residual = np.max(np.abs(np.degrees(wrap(recent - recent_phi))))
+        if recent_r >= FILTER_MIN_R and recent_residual <= 10:
+            self.mode = "новое положение"
+            self.r = recent_r
+            self.samples = deque(list(self.samples)[-FILTER_MIN_COUNT:], maxlen=FILTER_COUNT)
+            return recent_phi, None
+        self.mode = "неустойчивый"
+        return None, "Нестабильная фаза"
 
 
 def phase_to_angle(phi, phi_cal):
@@ -205,6 +279,39 @@ def phase_to_angle(phi, phi_cal):
     if abs(sin_theta) > 1:
         return None, delta_phi
     return np.degrees(np.arcsin(sin_theta)), delta_phi
+
+
+class AngleModel:
+    """Одноточечная геометрическая модель или измеренная монотонная
+    зависимость фазы от известного угла. В многоточечном режиме без экстраполяции."""
+    def __init__(self, zero_phi, points=None):
+        self.zero_phi = zero_phi
+        self.x = self.y = None
+        if points is None:
+            return
+        ordered = sorted(points.items())
+        angles = np.asarray([angle for angle, _ in ordered], dtype=float)
+        phases = np.asarray([wrap(phi - zero_phi) for _, phi in ordered], dtype=float)
+        if len(angles) < 3 or 0 not in points or angles[0] >= 0 or angles[-1] <= 0:
+            raise ValueError("Нужны известные углы слева, 0° и справа")
+        if np.any(np.abs(phases) > np.deg2rad(178)):
+            raise ValueError("Фаза калибровки слишком близко к неоднозначной границе")
+        steps = np.diff(phases)
+        # Не подгоняем немонотонную кривую, которая могла бы давать неоднозначный угол.
+        if np.all(steps > np.deg2rad(3)):
+            self.x, self.y = phases, angles
+        elif np.all(steps < -np.deg2rad(3)):
+            self.x, self.y = phases[::-1], angles[::-1]
+        else:
+            raise ValueError("Многоточечная калибровка немонотонна: проверьте антенны и условия")
+
+    def estimate(self, phi):
+        if self.x is None:
+            return phase_to_angle(phi, self.zero_phi)
+        delta = float(wrap(phi - self.zero_phi))
+        if delta < self.x[0] - 1e-9 or delta > self.x[-1] + 1e-9:
+            return None, delta
+        return float(np.interp(delta, self.x, self.y)), delta
 
 
 def info(m):
@@ -376,62 +483,92 @@ def run(visual=True):
             rx0, rx1 = sdr.rx()
             return analyze_samples(rx0, rx1, sample_rate, lo_freq, locked_freq)
 
-        input("\nРасположите разрешённый тестовый источник на 0°, "
-              "зафиксируйте оборудование и нажмите Enter...")
-        for _ in range(5):
-            sdr.rx()
-        cal_window = CalibrationWindow()
-        deadline = time.monotonic() + CAL_TIMEOUT_S
-        last_print = -float("inf")
-        calibration = None
+        def calibrate_at(angle, initial_freq=None):
+            input(f"\nУстановите разрешённый тестовый источник на известном угле "
+                  f"{angle:+d}° относительно нормали к базе, "
+                  "зафиксируйте оборудование и нажмите Enter...")
+            for _ in range(5):
+                sdr.rx()
+            cal_window = CalibrationWindow()
+            deadline = time.monotonic() + CAL_TIMEOUT_S
+            last_print = -float("inf")
+            while time.monotonic() < deadline:
+                tick = time.monotonic()
+                freq = initial_freq if initial_freq is not None else cal_window.locked_freq
+                m = measure(freq)
+                result = cal_window.add(m)
+                if result is not None:
+                    print(f"Калибровка {angle:+d}°: {np.degrees(result.phi):+.1f}° | "
+                          f"R={result.r:.3f} | Несущая: {result.freq / 1e6:.6f} МГц")
+                    return result
+                if tick - last_print >= PRINT_INTERVAL_S:
+                    print(f"Калибровка {len(cal_window.samples):02d}/{CAL_COUNT} | "
+                          f"R={cal_window.r:.3f} | "
+                          f"дрейф={cal_window.drift_deg:.1f}° | {info(m)}")
+                    last_print = tick
+                time.sleep(max(0.001, CAL_INTERVAL_S - (time.monotonic() - tick)))
+            return None
 
-        # Калибровка завершается только после достаточно длинного стабильного окна.
-        while time.monotonic() < deadline:
-            tick = time.monotonic()
-            m = measure(cal_window.locked_freq)
-            calibration = cal_window.add(m)
-            if calibration is not None:
-                break
-            if tick - last_print >= PRINT_INTERVAL_S:
-                print(f"Калибровка {len(cal_window.samples):02d}/{CAL_COUNT} | "
-                      f"R={cal_window.r:.3f} | "
-                      f"дрейф={cal_window.drift_deg:.1f}° | {info(m)}")
-                last_print = tick
-            time.sleep(max(0.001, RX_INTERVAL_S - (time.monotonic() - tick)))
-
+        calibration = calibrate_at(0)
         if calibration is None:
-            print("Калибровка не пройдена: за отведённое время не получен "
-                  "непрерывный стабильный участок. Проверьте RX и повторите тест.")
+            print("Калибровка не пройдена: нет устойчивого участка. Проверьте RX.")
             return
 
-        print(f"Калибровка завершена: {np.degrees(calibration.phi):+.1f}° | "
-              f"R={calibration.r:.3f} | "
-              f"Несущая: {calibration.freq / 1e6:.6f} МГц | "
-              f"Слежение ±{TRACK_HZ / 1e3:.0f} кГц\n")
+        angle_model = AngleModel(calibration.phi)
+        if MULTIPOINT_CAL:
+            points = {0: calibration.phi}
+            for angle in CAL_ANGLES:
+                if angle == 0:
+                    continue
+                result = calibrate_at(angle, calibration.freq)
+                if result is None:
+                    print(f"Многоточечная калибровка не пройдена на {angle:+d}°.")
+                    return
+                points[angle] = result.phi
+            try:
+                angle_model = AngleModel(calibration.phi, points)
+            except ValueError as e:
+                print(f"Ошибка калибровки: {e}")
+                return
+            print("Многоточечная калибровка активна; углы вне калиброванного сектора "
+                  "не выводятся. Повторите калибровку при изменении установки.")
+        print(f"Слежение ±{TRACK_HZ / 1e3:.0f} кГц вокруг "
+              f"{calibration.freq / 1e6:.6f} МГц")
 
         phase_filter = PhaseFilter()
         plot = DirectionPlot() if visual else None
-        last_print = -float("inf")
+        last_print = last_plot = -float("inf")
+        if plot is not None and MULTIPOINT_CAL:
+            plot.sign = 1  # Многоточечная калибровка определяет знак из известных углов.
         while plot is None or plot.is_open():
             tick = time.monotonic()
             # После калибровки не переключаемся на иной пик в широкой полосе.
             m = measure(calibration.freq)
-            phi, status = phase_filter.add(m)
+            phi, status = phase_filter.add(m, tick)
             angle_deg = None
             if phi is not None:
-                angle_deg, delta_phi = phase_to_angle(phi, calibration.phi)
+                angle_deg, delta_phi = angle_model.estimate(phi)
                 if angle_deg is None:
-                    status = "Недостоверный угол"
-            if plot is not None:
+                    status = "Вне допустимого угла"
+            if plot is not None and tick - last_plot >= PLOT_INTERVAL_S:
                 plot.update(angle_deg, m, status)
+                last_plot = tick
             if tick - last_print >= PRINT_INTERVAL_S:
                 if angle_deg is None:
-                    print(f"{status} | R окна: {phase_filter.r:.3f} | {info(m)}")
+                    raw = "—"
+                    if rejection_reason(m, RX_THRESHOLD_DB) is None:
+                        raw_angle, _ = angle_model.estimate(m.phi)
+                        sign = plot.sign if plot is not None else (1 if MULTIPOINT_CAL else ANGLE_SIGN)
+                        if raw_angle is not None:
+                            raw = f"{sign * raw_angle:+.1f}°"
+                    print(f"{status} | Сырой: {raw} | R окна: {phase_filter.r:.3f} | {info(m)}")
                 else:
-                    sign = plot.sign if plot is not None else ANGLE_SIGN
-                    print(f"Угол: {sign * angle_deg:+6.1f}° | "
+                    sign = plot.sign if plot is not None else (1 if MULTIPOINT_CAL else ANGLE_SIGN)
+                    raw_angle, _ = angle_model.estimate(m.phi)
+                    raw = "—" if raw_angle is None else f"{sign * raw_angle:+.1f}°"
+                    print(f"Угол: {sign * angle_deg:+6.1f}° | Сырой: {raw} | "
                           f"dPhi: {np.degrees(delta_phi):+6.1f}° | "
-                          f"R окна: {phase_filter.r:.3f} | {info(m)}")
+                          f"{phase_filter.mode} | R окна: {phase_filter.r:.3f} | {info(m)}")
                 last_print = tick
             remaining = max(0.001, RX_INTERVAL_S - (time.monotonic() - tick))
             if plot is None:
