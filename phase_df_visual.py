@@ -1,78 +1,221 @@
 # -*- coding: utf-8 -*-
 import time
+from collections import deque
+from typing import NamedTuple
+
 import numpy as np
 
 # --- НАСТРОЙКИ ---
 URI = "usb:1.1.5"
-TARGET_FREQ = int(1400.0e6)       # Частота ожидаемого сигнала
+TARGET_FREQ = int(1400.0e6)
 RX_LO_FREQ = TARGET_FREQ + 200_000
-RX_BANDWIDTH = int(1e6)           # Частоту дискретизации считываем с платы
+RX_BANDWIDTH = int(1e6)
 RX_GAIN = 55
-D_ANT = 0.105                     # м
+D_ANT = 0.105
 NUM_SAMPLES = 16384
-
-SEARCH_HZ = 30_000                # Поиск в пределах ±30 кГц от TARGET_FREQ
-CAL_THRESHOLD_DB = 25
-RX_THRESHOLD_DB = 25
-ANGLE_SIGN = 1                   # +1 или -1: проверить на известном направлении справа
-ON_TARGET_DEG = 5                 # Допуск индикатора, не гарантия точности
-ADC_LIMIT = 2040                  # Предупреждение для сырых 12-битных IQ
 C = 299792458.0
 WAVELENGTH = C / TARGET_FREQ
 
+SEARCH_HZ = 30_000          # Поиск при калибровке
+TRACK_HZ = 3_000            # Узкая полоса вокруг найденной несущей
+CAL_THRESHOLD_DB = 25
+RX_THRESHOLD_DB = 25
+ADC_LIMIT = 2040
+SEGMENTS = 4                # Проверяем фазу в четырёх частях IQ-буфера
+MIN_BUFFER_R = 0.95
+CAL_COUNT = 20              # Требуем непрерывный стабильный участок
+CAL_TIMEOUT_S = 30
+CAL_MIN_R = 0.99
+CAL_MAX_DRIFT_DEG = 8.0      # Разница фаз между первой и второй половиной
+CAL_MAX_SPREAD_HZ = 1_500
+FILTER_COUNT = 5
+FILTER_MIN_COUNT = 3
+FILTER_MIN_R = 0.98
+FILTER_MAX_RESIDUAL_DEG = 24.0
+RX_INTERVAL_S = 0.1
+PRINT_INTERVAL_S = 0.5
+ANGLE_SIGN = 1
+ON_TARGET_DEG = 5
+
+
+class Measurement(NamedTuple):
+    phi: float
+    freq: float
+    level0: float
+    level1: float
+    adc0: float
+    adc1: float
+    wide_peak: float
+    buffer_r: float
+
+
+class Calibration(NamedTuple):
+    phi: float
+    freq: float
+    r: float
+
+
+def wrap(phi):
+    return np.angle(np.exp(1j * phi))
+
+
+def circular_stats(phases):
+    vector = np.mean(np.exp(1j * np.asarray(phases)))
+    return float(np.angle(vector)), float(abs(vector))
+
+
 def adc_peak(iq):
-    # Проверяем I и Q отдельно, а не модуль комплексного отсчёта.
     return max(np.max(np.abs(iq.real)), np.max(np.abs(iq.imag)))
 
-def analyze_samples(rx0, rx1, sample_rate, lo_freq):
-    """Фаза, частота кандидата, уровни пика над фоном RX0/RX1 и пики АЦП."""
-    n = len(rx0)
-    if n != len(rx1) or n == 0:
-        raise ValueError("RX0 и RX1 должны иметь одинаковый ненулевой размер")
-    peak_adc0, peak_adc1 = adc_peak(rx0), adc_peak(rx1)
 
-    # Удаление DC и окно Ханна.
+def analyze_samples(rx0, rx1, sample_rate, lo_freq, locked_freq=None):
+    """Ищет общий спектральный пик и оценивает фазу в нескольких подблоках."""
+    rx0 = np.asarray(rx0)
+    rx1 = np.asarray(rx1)
+    n = len(rx0)
+    if rx0.ndim != 1 or rx1.ndim != 1 or n != len(rx1) or n < SEGMENTS * 16:
+        raise ValueError("Нужны два одномерных IQ-буфера одинакового размера")
+    if not np.all(np.isfinite(rx0)) or not np.all(np.isfinite(rx1)):
+        raise ValueError("IQ-буфер содержит NaN или Inf")
+
+    adc0, adc1 = adc_peak(rx0), adc_peak(rx1)
+    x0 = rx0 - np.mean(rx0)
+    x1 = rx1 - np.mean(rx1)
     win = np.hanning(n)
-    fft0 = np.fft.fft((rx0 - np.mean(rx0)) * win)
-    fft1 = np.fft.fft((rx1 - np.mean(rx1)) * win)
+    fft0 = np.fft.fft(x0 * win)
+    fft1 = np.fft.fft(x1 * win)
     freqs = np.fft.fftfreq(n, d=1 / sample_rate)
     rf_freqs = lo_freq + freqs
     mag0 = np.abs(fft0)
     mag1 = np.abs(fft1)
 
-    # Ищем сигнал только около ожидаемой частоты.
-    signal_mask = np.abs(rf_freqs - TARGET_FREQ) <= SEARCH_HZ
-    # Фон оцениваем в центральной части спектра без DC и целевого сигнала.
+    broad_mask = np.abs(rf_freqs - TARGET_FREQ) <= SEARCH_HZ
+    signal_mask = broad_mask.copy()
+    if locked_freq is not None:
+        signal_mask &= np.abs(rf_freqs - locked_freq) <= TRACK_HZ
+    # Фон всегда оцениваем вне полной полосы поиска, включая режим слежения.
     noise_mask = (
         (np.abs(freqs) < min(1e6, sample_rate * 0.4))
         & (np.abs(freqs) > 10_000)
-        & ~signal_mask
+        & ~broad_mask
     )
     if not np.any(signal_mask) or not np.any(noise_mask):
         raise ValueError("Целевая частота или полоса поиска вне диапазона")
-
     noise0 = max(np.median(mag0[noise_mask]), 1e-12)
     noise1 = max(np.median(mag1[noise_mask]), 1e-12)
-
-    # Один и тот же частотный бин должен быть сильным в обоих RX.
     indices = np.flatnonzero(signal_mask)
     score = np.minimum(mag0[indices] / noise0, mag1[indices] / noise1)
     peak_idx = indices[np.argmax(score)]
     level0 = 20 * np.log10(max(mag0[peak_idx] / noise0, 1e-12))
     level1 = 20 * np.log10(max(mag1[peak_idx] / noise1, 1e-12))
-    phi = np.angle(fft0[peak_idx] * np.conj(fft1[peak_idx]))
 
-    # Помогает увидеть, если самая сильная несущая находится вне маски.
+    # Когерентная оценка тона на выбранном FFT-бине в каждой четверти буфера.
+    # Общий временной сдвиг фазы сокращается в z0 * conj(z1).
+    length = n // SEGMENTS
+    kernel = np.hanning(length) * np.exp(
+        -2j * np.pi * freqs[peak_idx] * np.arange(length) / sample_rate
+    )
+    z0 = x0[:length * SEGMENTS].reshape(SEGMENTS, length) @ kernel
+    z1 = x1[:length * SEGMENTS].reshape(SEGMENTS, length) @ kernel
+    cross = z0 * np.conj(z1)
+    if np.any(np.abs(cross) < 1e-12):
+        phi, buffer_r = 0.0, 0.0
+    else:
+        phi, buffer_r = circular_stats(np.angle(cross))
+
     wide_indices = np.flatnonzero(np.abs(freqs) > 10_000)
     wide_peak = rf_freqs[wide_indices[np.argmax(mag0[wide_indices])]]
-    return phi, rf_freqs[peak_idx], level0, level1, peak_adc0, peak_adc1, wide_peak
+    return Measurement(phi, rf_freqs[peak_idx], level0, level1,
+                       adc0, adc1, wide_peak, buffer_r)
+
+
+def rejection_reason(m, threshold):
+    if max(m.adc0, m.adc1) >= ADC_LIMIT:
+        return "Перегрузка АЦП"
+    if min(m.level0, m.level1) < threshold:
+        return "Слабый сигнал в RX0/RX1"
+    if m.buffer_r < MIN_BUFFER_R:
+        return "Нестабильная фаза в буфере"
+    return None
+
+
+class CalibrationWindow:
+    """Скользящее окно непрерывных достоверных измерений."""
+    def __init__(self):
+        self.samples = deque(maxlen=CAL_COUNT)
+        self.r = 0.0
+        self.drift_deg = 0.0
+
+    @property
+    def locked_freq(self):
+        if not self.samples:
+            return None
+        return float(np.median([m.freq for m in self.samples]))
+
+    def add(self, m):
+        if rejection_reason(m, CAL_THRESHOLD_DB):
+            self.samples.clear()
+            self.r = 0.0
+            self.drift_deg = 0.0
+            return None
+        if self.samples and abs(m.freq - self.locked_freq) > CAL_MAX_SPREAD_HZ:
+            self.samples.clear()
+        self.samples.append(m)
+        phases = np.asarray([x.phi for x in self.samples])
+        phi, self.r = circular_stats(phases)
+        if len(self.samples) < CAL_COUNT:
+            return None
+        half = len(phases) // 2
+        left, _ = circular_stats(phases[:half])
+        right, _ = circular_stats(phases[half:])
+        self.drift_deg = abs(float(np.degrees(wrap(right - left))))
+        spread = np.ptp([x.freq for x in self.samples])
+        max_residual = np.max(np.abs(np.degrees(wrap(phases - phi))))
+        if (self.r < CAL_MIN_R or self.drift_deg > CAL_MAX_DRIFT_DEG
+                or spread > CAL_MAX_SPREAD_HZ or max_residual > 20):
+            return None
+        return Calibration(phi, self.locked_freq, self.r)
+
+
+class PhaseFilter:
+    """Отбрасывает сомнительные измерения, усредняет только согласованные фазы."""
+    def __init__(self):
+        self.phases = deque(maxlen=FILTER_COUNT)
+        self.r = 0.0
+
+    def add(self, m):
+        reason = rejection_reason(m, RX_THRESHOLD_DB)
+        if reason:
+            self.phases.clear()
+            self.r = 0.0
+            return None, reason
+        self.phases.append(m.phi)
+        if len(self.phases) < FILTER_MIN_COUNT:
+            return None, "Накопление измерений"
+        phi, self.r = circular_stats(self.phases)
+        residual = np.max(np.abs(np.degrees(wrap(np.asarray(self.phases) - phi))))
+        if self.r < FILTER_MIN_R or residual > FILTER_MAX_RESIDUAL_DEG:
+            return None, "Нестабильная фаза"
+        return phi, None
+
 
 def phase_to_angle(phi, phi_cal):
-    delta_phi = np.angle(np.exp(1j * (phi - phi_cal)))
+    delta_phi = wrap(phi - phi_cal)
     sin_theta = delta_phi * WAVELENGTH / (2 * np.pi * D_ANT)
     if abs(sin_theta) > 1:
         return None, delta_phi
     return np.degrees(np.arcsin(sin_theta)), delta_phi
+
+
+def info(m):
+    return (
+        f"Кандидат: {m.freq / 1e6:.6f} МГц | "
+        f"RX0: {m.level0:5.1f} дБ | RX1: {m.level1:5.1f} дБ | "
+        f"R буфера: {m.buffer_r:.3f} | "
+        f"АЦП: {m.adc0:4.0f}/{m.adc1:4.0f} | "
+        f"Макс. пик RX0: {m.wide_peak / 1e6:.6f} МГц"
+    )
+
 
 
 class DirectionPlot:
@@ -186,22 +329,22 @@ class DirectionPlot:
 
         if m is not None:
             self.metrics.set_text(f"RX0  {m[2]:.1f} дБ    |    RX1  {m[3]:.1f} дБ"
-                                  f"    |    {m[1] / 1e6:.6f} МГц")
+                                  f"    |    {m[1] / 1e6:.6f} МГц    |    R={m.buffer_r:.2f}")
         else:
             self.metrics.set_text("")
         self.fig.canvas.draw_idle()
 
-def run():
+def run(visual=True):
     import adi
-    import matplotlib
 
-    # Inline-графики Spyder — статические; для живого окна нужен GUI backend.
-    backend = str(matplotlib.get_backend()).lower()
-    if "inline" in backend or backend == "agg":
-        raise RuntimeError(
-            "Для живого окна в Spyder сначала выполните %matplotlib qt "
-            "в IPython Console, затем запустите файл."
-        )
+    if visual:
+        import matplotlib
+        backend = str(matplotlib.get_backend()).lower()
+        if "inline" in backend or backend == "agg":
+            raise RuntimeError(
+                "Для живого окна в Spyder сначала выполните %matplotlib qt "
+                "в IPython Console, затем запустите файл."
+            )
 
     sdr = None
     plot = None
@@ -209,7 +352,7 @@ def run():
         print(f"Подключение к Pluto+ по адресу {URI}...")
         sdr = adi.ad9361(uri=URI)
         sdr.rx_enabled_channels = [0, 1]
-        # Не записываем sample_rate: на этой прошивке запись FIR вызывала Errno 22.
+        # Не записываем sample_rate: на Tezuka запись FIR вызывала Errno 22.
         sdr.rx_lo = RX_LO_FREQ
         sdr.rx_rf_bandwidth = RX_BANDWIDTH
         sdr.rx_buffer_size = NUM_SAMPLES
@@ -218,12 +361,10 @@ def run():
         sdr.rx_hardwaregain_chan0 = RX_GAIN
         sdr.rx_hardwaregain_chan1 = RX_GAIN
 
-        # Считываем реально применённые настройки.
         sample_rate = int(sdr.sample_rate)
         lo_freq = int(sdr.rx_lo)
         print(f"RX LO: {lo_freq / 1e6:.6f} МГц | Fs: {sample_rate / 1e6:.3f} Мвыб/с")
         print(f"Цель: {TARGET_FREQ / 1e6:.6f} МГц | Поиск ±{SEARCH_HZ / 1e3:.0f} кГц")
-
         time.sleep(0.2)
         for _ in range(5):
             data = sdr.rx()
@@ -231,86 +372,75 @@ def run():
             raise RuntimeError("Не получены два IQ-буфера ожидаемого размера")
         print(f"RX0: {len(data[0])} | RX1: {len(data[1])} отсчётов")
 
-        def get_phase_diff():
+        def measure(locked_freq=None):
             rx0, rx1 = sdr.rx()
-            return analyze_samples(rx0, rx1, sample_rate, lo_freq)
+            return analyze_samples(rx0, rx1, sample_rate, lo_freq, locked_freq)
 
-        def info(m):
-            _, freq, level0, level1, adc0, adc1, wide_peak = m
-            return (
-                f"Кандидат: {freq / 1e6:.6f} МГц | "
-                f"RX0: {level0:5.1f} дБ | RX1: {level1:5.1f} дБ | "
-                f"АЦП: {adc0:4.0f}/{adc1:4.0f} | "
-                f"Макс. пик RX0: {wide_peak / 1e6:.6f} МГц"
-            )
-
-        def is_overload(m):
-            return max(m[4], m[5]) >= ADC_LIMIT
-
-        def is_detected(m, threshold):
-            return min(m[2], m[3]) >= threshold and not is_overload(m)
-
-        # 2. Калибровка: известный сигнал, угол 0° (перпендикулярно базе).
-        input("\nРасположите разрешённый тестовый источник на направлении 0° и нажмите Enter...")
-        # Отбрасываем несколько буферов, накопленных во время ожидания.
+        input("\nРасположите разрешённый тестовый источник на 0°, "
+              "зафиксируйте оборудование и нажмите Enter...")
         for _ in range(5):
             sdr.rx()
-        cal_phases = []
-        for i in range(15):
-            m = get_phase_diff()
-            print(f"Калибровка {i + 1:02d}/15 | {info(m)}")
-            if is_detected(m, CAL_THRESHOLD_DB):
-                cal_phases.append(m[0])
-            time.sleep(0.05)
-
-        if len(cal_phases) < 5:
-            print("Ошибка калибровки: недостаточно измерений с хорошим сигналом в обоих RX без перегрузки.")
-            return
-
-        cal_vector = np.mean(np.exp(1j * np.asarray(cal_phases)))
-        consistency = abs(cal_vector)
-        if consistency < 0.90:
-            print(f"Ошибка калибровки: нестабильная фаза (R={consistency:.2f}).")
-            return
-
-        phi_cal = np.angle(cal_vector)
-        print(f"Калибровка завершена: {np.degrees(phi_cal):+.1f}° | "
-              f"R={consistency:.2f} | Принято {len(cal_phases)}/15\n")
-
-        # 3. Живой график. Измерения без сглаживания, вывод в CMD/Spyder — реже.
-        plot = DirectionPlot()
+        cal_window = CalibrationWindow()
+        deadline = time.monotonic() + CAL_TIMEOUT_S
         last_print = -float("inf")
-        while plot.is_open():
-            tick = time.monotonic()
-            m = get_phase_diff()
-            angle_deg = None
-            if is_overload(m):
-                status = "Перегрузка АЦП"
-            elif not is_detected(m, RX_THRESHOLD_DB):
-                status = "Сигнал не подтверждён"
-            else:
-                angle_deg, delta_phi = phase_to_angle(m[0], phi_cal)
-                status = "Недостоверный угол"
-            plot.update(angle_deg, m, status)
-            if tick - last_print >= 0.5:
-                if angle_deg is None:
-                    print(f"{status} | {info(m)}")
-                else:
-                    print(f"Угол: {plot.sign * angle_deg:+6.1f}° | "
-                          f"dPhi: {np.degrees(delta_phi):+6.1f}° | {info(m)}")
-                last_print = tick
+        calibration = None
 
-            # Сохраняем рабочую задержку приёмного цикла (не 0.5 с).
-            # GUI-события обрабатываются во время паузы.
-            remaining = max(0.001, 0.1 - (time.monotonic() - tick))
-            if plot.is_open():
+        # Калибровка завершается только после достаточно длинного стабильного окна.
+        while time.monotonic() < deadline:
+            tick = time.monotonic()
+            m = measure(cal_window.locked_freq)
+            calibration = cal_window.add(m)
+            if calibration is not None:
+                break
+            if tick - last_print >= PRINT_INTERVAL_S:
+                print(f"Калибровка {len(cal_window.samples):02d}/{CAL_COUNT} | "
+                      f"R={cal_window.r:.3f} | "
+                      f"дрейф={cal_window.drift_deg:.1f}° | {info(m)}")
+                last_print = tick
+            time.sleep(max(0.001, RX_INTERVAL_S - (time.monotonic() - tick)))
+
+        if calibration is None:
+            print("Калибровка не пройдена: за отведённое время не получен "
+                  "непрерывный стабильный участок. Проверьте RX и повторите тест.")
+            return
+
+        print(f"Калибровка завершена: {np.degrees(calibration.phi):+.1f}° | "
+              f"R={calibration.r:.3f} | "
+              f"Несущая: {calibration.freq / 1e6:.6f} МГц | "
+              f"Слежение ±{TRACK_HZ / 1e3:.0f} кГц\n")
+
+        phase_filter = PhaseFilter()
+        plot = DirectionPlot() if visual else None
+        last_print = -float("inf")
+        while plot is None or plot.is_open():
+            tick = time.monotonic()
+            # После калибровки не переключаемся на иной пик в широкой полосе.
+            m = measure(calibration.freq)
+            phi, status = phase_filter.add(m)
+            angle_deg = None
+            if phi is not None:
+                angle_deg, delta_phi = phase_to_angle(phi, calibration.phi)
+                if angle_deg is None:
+                    status = "Недостоверный угол"
+            if plot is not None:
+                plot.update(angle_deg, m, status)
+            if tick - last_print >= PRINT_INTERVAL_S:
+                if angle_deg is None:
+                    print(f"{status} | R окна: {phase_filter.r:.3f} | {info(m)}")
+                else:
+                    sign = plot.sign if plot is not None else ANGLE_SIGN
+                    print(f"Угол: {sign * angle_deg:+6.1f}° | "
+                          f"dPhi: {np.degrees(delta_phi):+6.1f}° | "
+                          f"R окна: {phase_filter.r:.3f} | {info(m)}")
+                last_print = tick
+            remaining = max(0.001, RX_INTERVAL_S - (time.monotonic() - tick))
+            if plot is None:
+                time.sleep(remaining)
+            elif plot.is_open():
                 plot.plt.pause(remaining)
         print("\nОкно закрыто. Пеленгатор остановлен.")
     except KeyboardInterrupt:
         print("\nПеленгатор остановлен.")
-    except Exception as e:
-        print(f"Ошибка: {type(e).__name__}: {e}")
-        raise
     finally:
         if plot is not None:
             plot.close()
@@ -319,6 +449,7 @@ def run():
                 sdr.rx_destroy_buffer()
             except Exception as e:
                 print(f"Не удалось освободить RX-буфер: {e}")
+
 
 if __name__ == "__main__":
     run()
