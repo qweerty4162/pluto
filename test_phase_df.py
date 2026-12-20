@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 import numpy as np
-import phase_df_visual as p
+import phase_df_v2 as p
 
 
 class DirectionFinderTests(unittest.TestCase):
